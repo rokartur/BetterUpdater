@@ -63,7 +63,7 @@ final class UpdateWindowView: NSView {
 
     // Available state
     private let skipButton = NSButton(title: String(localized: "Skip This Version", table: "Updater", bundle: .module), target: nil, action: nil)
-    private let remindButton = NSButton(title: String(localized: "Remind me in 3 days", table: "Updater", bundle: .module), target: nil, action: nil)
+    private let remindButton = NSPopUpButton(frame: .zero, pullsDown: true)
     private let installButton = NSButton(title: String(localized: "Install Update", table: "Updater", bundle: .module), target: nil, action: nil)
 
     // Downloading state
@@ -313,13 +313,22 @@ final class UpdateWindowView: NSView {
         skipButton.toolTip = String(localized: "Don't remind me about this version", table: "Updater", bundle: .module)
         actionBarContainer.addSubview(skipButton)
 
-        // Remind button — secondary push, escape-bound.
+        // A pull-down reserves its first item for the button title.
         remindButton.translatesAutoresizingMaskIntoConstraints = false
         remindButton.bezelStyle = .push
         remindButton.controlSize = .large
-        remindButton.target = self
-        remindButton.action = #selector(remindTapped)
-        remindButton.keyEquivalent = "\u{1b}" // Escape
+        remindButton.addItem(withTitle: String(localized: "Remind me", table: "Updater", bundle: .module))
+        for delay in GitHubUpdater.ReminderDelay.allCases {
+            let title = switch delay {
+            case .hour: String(localized: "Remind me in 1 hour", table: "Updater", bundle: .module)
+            case .day: String(localized: "Remind me in 1 day", table: "Updater", bundle: .module)
+            case .threeDays: String(localized: "Remind me in 3 days", table: "Updater", bundle: .module)
+            }
+            let item = NSMenuItem(title: title, action: #selector(selectReminder(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = delay.rawValue
+            remindButton.menu?.addItem(item)
+        }
         actionBarContainer.addSubview(remindButton)
 
         // Install button — primary CTA. Symbol image leading + bold title
@@ -1034,6 +1043,20 @@ final class UpdateWindowView: NSView {
 
     @objc private func skipTapped() {
         updater.skipCurrentUpdate()
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if !remindButton.isHiddenOrHasHiddenAncestor, event.charactersIgnoringModifiers == "\u{1b}",
+           event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]) {
+            updater.remindLater()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    @objc private func selectReminder(_ sender: NSMenuItem) {
+        guard let delay = GitHubUpdater.ReminderDelay(rawValue: sender.tag) else { return }
+        updater.remindLater(after: delay)
     }
 
     @objc private func remindTapped() {

@@ -461,6 +461,7 @@ public final class GitHubUpdater: ObservableObject {
                 // the user can re-open via the menubar. Forced (manual) checks
                 // and version-change events always pop fresh.
                 if force || shouldAutoPresentUpdateWindow(forVersion: latestVersion) {
+                    reminderDelay = nil
                     lastAutoShownVersion = latestVersion
                     lastAutoShownAt = Date()
                     UpdateWindowPresenter.shared.show()
@@ -734,23 +735,37 @@ public final class GitHubUpdater: ObservableObject {
     /// Skip the currently offered update version
     public func skipCurrentUpdate() {
         if let version = latestRelease?.version {
+            reminderDelay = nil
+            rescheduleAutomaticCheck()
             skippedVersion = version
             UpdaterLog.updater.info("User skipped version \(version)")
         }
         state = .idle
     }
 
-    /// Close update window without skipping — popup re-appears only after the
-    /// auto-show snooze window expires (`autoShowSnoozeInterval`) or when a
-    /// newer version ships. The menu bar update button stays in `.available`
-    /// so the user can re-open the window on demand.
+    enum ReminderDelay: Int, CaseIterable {
+        case hour = 3600
+        case day = 86400
+        case threeDays = 259200
+    }
+
+    // Only explicit reminders may advance a scheduled check. Older installs
+    // have no delay key and retain the original three-day suppression.
+    private var reminderDelay: ReminderDelay? {
+        get { ReminderDelay(rawValue: UserDefaults.standard.integer(forKey: "GitHubUpdater.reminderDelaySeconds")) }
+        set { UserDefaults.standard.set(newValue?.rawValue, forKey: "GitHubUpdater.reminderDelaySeconds") }
+    }
+
     public func remindLater() {
+        remindLater(after: .threeDays)
+    }
+
+    func remindLater(after delay: ReminderDelay) {
         if let version = latestRelease?.version {
             lastAutoShownVersion = version
             lastAutoShownAt = Date()
-            UpdaterLog.updater.info("User chose 'Remind Me Later' for \(version); auto-popup snoozed for \(Int(Self.autoShowSnoozeInterval / 86400))d")
-        } else {
-            UpdaterLog.updater.info("User chose 'Remind Me Later'")
+            reminderDelay = delay
+            rescheduleAutomaticCheck()
         }
         UpdateWindowPresenter.shared.hide()
     }
@@ -759,7 +774,7 @@ public final class GitHubUpdater: ObservableObject {
     /// user dismisses it. Forced checks (menu "Check for Updates") and a
     /// genuinely newer version always bypass the snooze. Matches the
     /// "Remind me in 3 days" button label in `UpdateWindowView`.
-    nonisolated static let autoShowSnoozeInterval: TimeInterval = 3 * 24 * 60 * 60
+    nonisolated static let autoShowSnoozeInterval: TimeInterval = TimeInterval(ReminderDelay.threeDays.rawValue)
 
     /// Whether the auto-popup should fire for `version` right now. False when
     /// the user already saw (and dismissed) the same version within the
@@ -771,7 +786,7 @@ public final class GitHubUpdater: ObservableObject {
             lastAutoShownVersion: lastAutoShownVersion,
             lastAutoShownAt: lastAutoShownAt,
             now: Date(),
-            snoozeInterval: Self.autoShowSnoozeInterval
+            snoozeInterval: reminderDelay.map { TimeInterval($0.rawValue) } ?? Self.autoShowSnoozeInterval
         )
     }
 
@@ -1412,7 +1427,7 @@ public final class GitHubUpdater: ObservableObject {
             while !Task.isCancelled {
                 guard let self else { break }
 
-                let nextDate = await self.computeNextCheckDate(interval: interval)
+                let nextDate = self.computeNextCheckDate(interval: interval)
                 let delay = nextDate.timeIntervalSinceNow
 
                 if delay > 0 {
@@ -1448,6 +1463,9 @@ public final class GitHubUpdater: ObservableObject {
             interval: interval,
             lastCheckDate: lastCheckDate,
             lastFailureDate: lastFailureDate,
+            reminderAt: reminderDelay.flatMap { delay in
+                lastAutoShownAt?.addingTimeInterval(TimeInterval(delay.rawValue))
+            },
             retryNotBefore: rateLimitedUntil,
             now: Date()
         )
@@ -1459,6 +1477,7 @@ public final class GitHubUpdater: ObservableObject {
         interval: TimeInterval,
         lastCheckDate: Date?,
         lastFailureDate: Date?,
+        reminderAt: Date? = nil,
         retryNotBefore: Date? = nil,
         now: Date
     ) -> Date {
@@ -1471,7 +1490,14 @@ public final class GitHubUpdater: ObservableObject {
             let safeFailure = failure > now ? now : failure
             scheduled = safeFailure.addingTimeInterval(GitHubUpdaterConfig.errorRetryInterval)
         } else {
-            scheduled = successNext
+            // Consume a deadline once a successful check has crossed it.
+            // Respect the same minimum spacing as checkForUpdates.
+            if let reminderAt, reminderAt > (lastCheckDate ?? .distantPast) {
+                let earliest = lastCheckDate?.addingTimeInterval(GitHubUpdaterConfig.minManualCheckInterval) ?? now
+                scheduled = min(successNext, max(earliest, reminderAt))
+            } else {
+                scheduled = successNext
+            }
         }
 
         // A rate-limit reset outranks the retry cadence: retrying before it
