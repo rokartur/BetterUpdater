@@ -3,6 +3,12 @@ import XCTest
 
 final class GitHubUpdateDecisionTests: XCTestCase {
 
+    func testMetadataDoesNotAffectVersionPrecedence() {
+        XCTAssertGreaterThan(ParsedVersion("v1.2.3+42"), ParsedVersion("1.2.2"))
+        XCTAssertEqual(ParsedVersion("1.2.3-beta.2+build-1"), ParsedVersion("1.2.3-beta.2"))
+        XCTAssertLessThan(ParsedVersion("1.0.0-10"), ParsedVersion("1.0.0-1a"))
+    }
+
     func testSameVersionNoBuildNumberDoesNotOfferUpdate() {
         let decision = GitHubUpdateDecision.evaluate(GitHubUpdateDecision.Input(
             currentVersion: "26.5.6",

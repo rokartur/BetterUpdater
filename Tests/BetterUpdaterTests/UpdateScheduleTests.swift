@@ -13,6 +13,20 @@ final class UpdateScheduleTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_750_000_000)
     private let interval: TimeInterval = 60 * 60 // DEBUG "daily" cadence
 
+    @MainActor
+    func testBusyCheckRetriesUntilSchedulerReplacesTask() async {
+        let task = Task { @MainActor in
+            var attempts = 0
+            await GitHubUpdater.runDueCheck(retryDelay: .zero) {
+                attempts += 1
+                if attempts == 2 { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+            return attempts
+        }
+        let attempts = await task.value
+        XCTAssertEqual(attempts, 2)
+    }
+
     func testFailureWithStaleAnchorNeverSchedulesInThePast() {
         let next = GitHubUpdater.nextCheckDate(
             interval: interval,

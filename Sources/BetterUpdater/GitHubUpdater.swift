@@ -58,7 +58,8 @@ struct ParsedVersion: Equatable, Comparable {
 
     init(_ raw: String) {
         let trimmed = raw.hasPrefix("v") ? String(raw.dropFirst()) : raw
-        let parts = trimmed.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        let version = trimmed.prefix { $0 != "+" }
+        let parts = version.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
         let coreStr = String(parts.first ?? "")
         self.core = coreStr.split(separator: ".").compactMap { Int($0) }
         if parts.count > 1 {
@@ -88,9 +89,10 @@ struct ParsedVersion: Equatable, Comparable {
                 let a = lhs.prerelease[prereleaseIndex]
                 let b = rhs.prerelease[prereleaseIndex]
                 if a == b { continue }
-                if let ai = Int(a), let bi = Int(b) {
-                    return ai < bi
-                }
+                let numericA = a.allSatisfy { $0.isASCII && $0.isNumber }
+                let numericB = b.allSatisfy { $0.isASCII && $0.isNumber }
+                if numericA != numericB { return numericA }
+                if numericA, a.count != b.count { return a.count < b.count }
                 return a < b
             }
             return lhs.prerelease.count < rhs.prerelease.count
@@ -396,6 +398,9 @@ public final class GitHubUpdater: ObservableObject {
             }
         }
 
+        // A successful check may return early for a skipped version.
+        defer { rescheduleAutomaticCheck() }
+
         // Manual checks (force=true) always surface errors. Silent autoruns
         // bottle them up into `.idle` so we don't drum up an .error popup on
         // every transient network blip.
@@ -487,11 +492,6 @@ public final class GitHubUpdater: ObservableObject {
                 state = .idle
             }
         }
-
-        // Re-anchor the automatic loop. Success paths align the next fire
-        // to lastCheckDate + interval; failure paths trigger a shorter retry
-        // via lastFailureDate + errorRetryInterval.
-        rescheduleAutomaticCheck()
     }
 
     /// Download the latest update
@@ -1414,6 +1414,23 @@ public final class GitHubUpdater: ObservableObject {
             .replacingOccurrences(of: "\"", with: "\\\"")
     }
     
+    // A completed check replaces and cancels this task. If the installer
+    // is busy or the check was throttled, retry without spinning on a past date.
+    static func runDueCheck(
+        retryDelay: Duration = .seconds(GitHubUpdaterConfig.minManualCheckInterval),
+        check: () async -> Void
+    ) async {
+        while !Task.isCancelled {
+            await check()
+            guard !Task.isCancelled else { return }
+            do {
+                try await Task.sleep(for: retryDelay)
+            } catch {
+                return
+            }
+        }
+    }
+
     private func rescheduleAutomaticCheck() {
         cancelAutomaticCheck()
 
@@ -1424,23 +1441,13 @@ public final class GitHubUpdater: ObservableObject {
         }
 
         automaticCheckTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { break }
-
-                let nextDate = self.computeNextCheckDate(interval: interval)
-                let delay = nextDate.timeIntervalSinceNow
-
-                if delay > 0 {
-                    try? await Task.sleep(for: .seconds(delay))
-                }
-
-                guard !Task.isCancelled else { break }
-
+            guard let self else { return }
+            let delay = self.computeNextCheckDate(interval: interval).timeIntervalSinceNow
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            await Self.runDueCheck {
                 await self.checkForUpdates(force: false)
-
-                // checkForUpdates calls rescheduleAutomaticCheck which cancels
-                // this task and spawns a fresh one. Exit cleanly.
-                break
             }
         }
 
